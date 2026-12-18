@@ -2,15 +2,23 @@
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 VERIFY_SECONDS = 60
+WARNING_SECONDS = 30
+BUTTON = "✅ Soy humano"
+PROMPT = ("¿Eres una persona real o una cuenta falsa?\n\n"
+          "Pulsa «Soy humano» para seguir disfrutando del contenido de nuestro canal. "
+          "Si no confirmas en 60 segundos, te expulsaremos automáticamente del canal.")
 log = logging.getLogger("verify_gate")
 
 
@@ -59,6 +67,9 @@ class Gate:
     def remove(self, uid):
         self.write("DELETE FROM attempts WHERE user_id=?", uid)
 
+    def schedule(self, uid, action, when):
+        self.write("UPDATE attempts SET action=?, next_try=? WHERE user_id=?", action, when, uid)
+
     def begin(self, uid, event_id, dm_id, request_date=None):
         row = self.attempt(uid)
         if row and row["event_id"] == event_id:
@@ -84,10 +95,13 @@ class Gate:
         if (row and row["awaiting_join"] and row["deadline"] is not None
                 and event["date"] <= row["request_date"] + 300):
             # The pre-approval DM already belongs to this admission.
+            action, when = row["action"], row["next_try"]
+            if action == "warn_request":
+                action = "warn"  # An admin admitted them before the reminder.
+            elif action == "approve":
+                action, when = ("done", None) if row["verified"] else ("expire", row["deadline"])
             self.write("""UPDATE attempts SET awaiting_join=0, event_id=?,
-                          action=CASE WHEN verified THEN 'done' ELSE 'expire' END,
-                          next_try=CASE WHEN verified THEN NULL ELSE deadline END
-                          WHERE user_id=?""", event_id, uid)
+                          action=?, next_try=? WHERE user_id=?""", event_id, action, when, uid)
         else:
             log.info("Received chat_member for %s; attempting a post-join verification DM", uid)
             self.begin(uid, event_id, uid)
@@ -103,32 +117,43 @@ class Gate:
                     self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
                     log.info("Request for %s awaits admin review", uid)
                     return
-                self.api("sendMessage", chat_id=row["dm_id"],
-                         text="Tap Verify Me within 60 seconds to keep your channel membership. "
-                              "If the timer expires, the channel will ban your account.",
+                self.api("sendAnimation", chat_id=row["dm_id"], caption=PROMPT,
                          reply_markup={"inline_keyboard": [[
-                             {"text": "✅ Verify Me", "callback_data": "v:" + row["token"]}
+                             {"text": BUTTON, "callback_data": "v:" + row["token"]}
                          ]]})
                 until = self.now() + VERIFY_SECONDS
-                approve = bool(row["awaiting_join"])
                 self.write("UPDATE attempts SET deadline=?, action=?, next_try=? WHERE user_id=?",
-                           until, "approve" if approve else "expire", self.now() if approve else until, uid)
+                           until, "warn_request" if row["awaiting_join"] else "warn",
+                           until - WARNING_SECONDS, uid)
                 log.info("Sent verification to user %s", uid)
-                if approve:
-                    self.advance(self.attempt(uid))
+            elif action in ("warn", "warn_request"):
+                self.warn(row)
             elif action == "approve":
-                still_timely = row["verified"] or self.now() < row["deadline"]
-                if self.handle_requests and still_timely and self.now() < row["request_date"] + 300:
+                if not row["verified"] and self.now() >= row["deadline"]:
+                    self.schedule(uid, "expire_request", self.now())
+                    self.advance(self.attempt(uid))
+                    return
+                if self.handle_requests and self.now() < row["request_date"] + 300:
                     self.api("approveChatJoinRequest", chat_id=self.channel_id, user_id=uid)
                     log.info("Approved join request for %s", uid)
                 else:
                     log.info("Request for %s awaits admin review", uid)
                 self.after_approval(row)
-            elif action == "expire":
+            elif action in ("expire", "expire_request"):
                 member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
                 if subscriber(member):
                     self.api("banChatMember", chat_id=self.channel_id, user_id=uid)
                     log.info("Banned unverified subscriber %s", uid)
+                elif (action == "expire_request" and member["status"] == "left"
+                      and self.handle_requests and self.now() < row["request_date"] + 300):
+                    # The worker missed the entire warning/admission window.
+                    try:
+                        self.api("declineChatJoinRequest", chat_id=self.channel_id, user_id=uid)
+                    except ApiError as error:
+                        if error.code != 400:
+                            raise
+                        log.info("Telegram could not decline the expired request for %s: %s",
+                                 uid, error.description)
                 self.remove(uid)
         except ApiError as error:
             if error.code in (401, 409):
@@ -143,13 +168,44 @@ class Gate:
                 # Another admin may already have processed the request.
                 self.after_approval(row)
             else:
-                self.write("UPDATE attempts SET next_try=? WHERE user_id=?",
-                           self.now() + max(error.retry_after, 5 if error.code != 403 else 300), uid)
+                retry_at = self.now() + max(error.retry_after, 5 if error.code != 403 else 300)
+                if action == "approve" and not row["verified"]:
+                    retry_at = min(retry_at, row["deadline"])
+                self.write("UPDATE attempts SET next_try=? WHERE user_id=?", retry_at, uid)
 
     def after_approval(self, row):
         action = "done" if row["verified"] else "expire"
         self.write("UPDATE attempts SET action=?, next_try=? WHERE user_id=?", action,
                    None if row["verified"] else row["deadline"], row["user_id"])
+
+    def warn(self, row):
+        uid = row["user_id"]
+        remaining = math.ceil(row["deadline"] - self.now())
+        pending_request = row["action"] == "warn_request"
+        if remaining <= 0:
+            self.schedule(uid, "expire_request" if pending_request else "expire", self.now())
+            self.advance(self.attempt(uid))
+            return
+        # Persist the next step first. A restart or an ambiguous network error
+        # must not cause a second copy of the warning or reset the deadline.
+        self.schedule(uid, "approve" if pending_request else "expire",
+                      self.now() if pending_request else row["deadline"])
+        interval = f"Quedan {remaining} segundos" if remaining != 1 else "Queda 1 segundo"
+        try:
+            self.api("sendMessage", chat_id=row["dm_id"],
+                     text=f"⚠️ {interval}. Pulsa «Soy humano» en el mensaje anterior "
+                          "para seguir en el canal.")
+            log.info("Sent verification warning to user %s", uid)
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            log.warning("Warning DM for %s: Telegram %s (%s)", uid, error.code, error.description)
+            retry_at = self.now() + max(error.retry_after, 1)
+            if error.code == 429 and retry_at < row["deadline"]:
+                self.schedule(uid, row["action"], retry_at)
+                return
+        if pending_request:
+            self.advance(self.attempt(uid))
 
     def expire(self):
         # Bound each batch so callbacks continue getting a turn during a large influx.
@@ -176,26 +232,30 @@ class Gate:
         valid = row and data[2:] == row["token"] and row["deadline"] is not None
         confirmed = False
         if not valid:
-            answer = "This verification button is no longer active for your account."
+            answer = "Este botón ya no está activo para tu cuenta."
         elif row["verified"]:
-            answer = "You’re already verified."
+            answer = "Tu cuenta ya está verificada."
             confirmed = True
         elif self.now() >= row["deadline"]:
-            answer = "The 60-second verification window has closed."
+            answer = "Se ha agotado el plazo de 60 segundos."
         else:
-            self.write("""UPDATE attempts SET verified=1,
-                          action=CASE WHEN action='approve' THEN action ELSE 'done' END,
-                          next_try=CASE WHEN action='approve' THEN next_try ELSE NULL END
-                          WHERE user_id=?""", uid)
-            answer = "✅ Verification complete."
+            approve = row["action"] in ("warn_request", "approve")
+            self.write("UPDATE attempts SET verified=1, action=?, next_try=? WHERE user_id=?",
+                       "approve" if approve else "done", self.now() if approve else None, uid)
+            answer = "✅ Tu cuenta está verificada."
             confirmed = True
             log.info("User %s verified", uid)
         self.feedback("answerCallbackQuery", callback_query_id=query["id"], text=answer, show_alert=True)
+        if confirmed and not row["verified"] and row["action"] in ("warn_request", "approve"):
+            self.advance(self.attempt(uid))
         message = query.get("message")
-        if confirmed and message:
-            if message["chat"]["id"] == row["dm_id"]:
+        if confirmed and message and message["chat"]["id"] == row["dm_id"]:
+            if "animation" in message or "caption" in message:
+                self.feedback("editMessageCaption", chat_id=row["dm_id"],
+                              message_id=message["message_id"], caption="✅ Verificación completada.")
+            else:  # Buttons on text prompts sent before this version still work.
                 self.feedback("editMessageText", chat_id=row["dm_id"],
-                              message_id=message["message_id"], text="✅ Verification complete.")
+                              message_id=message["message_id"], text="✅ Verificación completada.")
 
     def start(self, message):
         command = message.get("text", "").split(maxsplit=1)
@@ -210,7 +270,8 @@ class Gate:
                 if error.code not in (400, 403):
                     raise
                 log.warning("Membership lookup for %s failed: Telegram %s", uid, error.code)
-                self.feedback("sendMessage", chat_id=uid, text="Ask a channel admin to check your membership.")
+                self.feedback("sendMessage", chat_id=uid,
+                              text="Pide a un administrador del canal que compruebe tu suscripción.")
                 return
             if subscriber(member):
                 self.write("UPDATE attempts SET action='send', dm_id=?, next_try=? WHERE user_id=?",
@@ -221,17 +282,17 @@ class Gate:
             row = None
         extra = {}
         if row and row["verified"]:
-            text = "You’re already verified for this channel."
+            text = "Tu cuenta ya está verificada para este canal."
         elif row and row["deadline"] is not None:
-            text = ("Use the Verify Me button in the earlier message."
-                    if self.now() < row["deadline"] else "Your verification window has closed.")
+            text = ("Pulsa el botón de verificación en el mensaje anterior."
+                    if self.now() < row["deadline"] else "Se ha agotado el plazo de verificación.")
         elif row and row["awaiting_join"]:
-            text = "Your join request is pending. Contact a channel admin for help."
+            text = "Tu solicitud está pendiente. Si necesitas ayuda, contacta con un administrador del canal."
         elif self.invite_link:
-            text = "Join the channel below, then come back here for your Verify Me button."
-            extra["reply_markup"] = {"inline_keyboard": [[{"text": "Join channel", "url": self.invite_link}]]}
+            text = "Abre la invitación al canal y vuelve a este chat para verificar tu cuenta."
+            extra["reply_markup"] = {"inline_keyboard": [[{"text": "Abrir invitación", "url": self.invite_link}]]}
         else:
-            text = "Open the channel invite from the admin. When you join, check this chat for Verify Me."
+            text = "Abre la invitación del administrador y vuelve a este chat para verificar tu cuenta."
         self.feedback("sendMessage", chat_id=uid, text=text, **extra)
 
     def handle(self, update):
@@ -258,14 +319,58 @@ class Gate:
 
 
 class Telegram:
-    def __init__(self, token):
+    def __init__(self, token, countdown_path=None):
         self.token = token
+        path = Path(countdown_path) if countdown_path else Path(__file__).with_name("cuenta_atras.mp4")
+        try:
+            self.countdown = path.read_bytes()
+        except OSError as error:
+            raise SystemExit(f"Cannot read {path}: {error.strerror}. Deploy cuenta_atras.mp4 beside verify_gate.py.") from None
+        if not self.countdown:
+            raise SystemExit(f"The countdown animation is empty: {path}")
+        self.animation_id = None
 
     def __call__(self, method, **params):
+        if method != "sendAnimation" or "animation" in params:
+            return self._request(method, params)
+        if self.animation_id:
+            try:
+                return self._request(method, {**params, "animation": self.animation_id})
+            except ApiError as error:
+                invalid_id = ("wrong file identifier", "wrong remote file identifier", "invalid file id",
+                              "invalid file_id", "file_id_invalid", "file_reference_expired",
+                              "file reference expired")
+                if error.code != 400 or not any(s in error.description.lower() for s in invalid_id):
+                    raise
+                self.animation_id = None
+        message = self._request(method, params, upload_animation=True)
+        self.animation_id = message.get("animation", {}).get("file_id")
+        return message
+
+    def animation_form(self, params):
+        boundary = secrets.token_hex(24)
+        parts = []
+        for name, value in params.items():
+            field = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+                         f'{field}\r\n'.encode("utf-8"))
+        parts.extend([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="animation"; '
+            'filename="cuenta_atras.mp4"\r\nContent-Type: video/mp4\r\n\r\n'.encode("ascii"),
+            self.countdown,
+            f'\r\n--{boundary}--\r\n'.encode("ascii")
+        ])
+        return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+    def _request(self, method, params, *, upload_animation=False):
+        if upload_animation:
+            body, content_type = self.animation_form(params)
+        else:
+            body, content_type = json.dumps(params).encode(), "application/json"
         request = Request(
             f"https://api.telegram.org/bot{self.token}/{method}",
-            data=json.dumps(params).encode(),
-            headers={"Content-Type": "application/json"},
+            data=body,
+            headers={"Content-Type": content_type},
         )
         try:
             try:
@@ -331,15 +436,29 @@ def read_checkpoint(db, bot_id, channel_id):
     return row[2] if time.time() - row[3] < 86400 else 0
 
 
-def poll(db, api, gate, offset):
+def receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up):
+    # Only the network read runs on this thread. Handle callbacks, timers and
+    # all SQLite writes serially so a verification and a ban cannot race.
+    future = worker.submit(api, "getUpdates", offset=offset, allowed_updates=allowed,
+                           timeout=2, limit=batch_size)
+    while caught_up and not future.done():
+        due = gate.db.execute("SELECT MIN(next_try) FROM attempts").fetchone()[0]
+        delay = max(0, due - gate.now()) if due is not None else None
+        ready, _ = wait([future], timeout=delay)
+        if ready:
+            break
+        gate.expire()
+    return future.result()
+
+
+def poll(db, api, gate, offset, worker):
     allowed = ["message", "chat_member", "chat_join_request", "callback_query"]
     batch_size = 20
     backoff = 1
     caught_up = False
     while True:
         try:
-            updates = api("getUpdates", offset=offset, allowed_updates=allowed,
-                          timeout=2, limit=batch_size)
+            updates = receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up)
             if not updates and offset:
                 # This poll acknowledged the previous batch server-side.
                 with db:
@@ -393,7 +512,8 @@ def main():
     try:
         offset = read_checkpoint(db, bot_id, channel_id)
         gate = Gate(db, api, channel_id, invite, time.time, handle_requests=handle_requests)
-        poll(db, api, gate, offset)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            poll(db, api, gate, offset, worker)
     finally:
         db.close()
 
