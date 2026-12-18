@@ -89,6 +89,7 @@ class Gate:
                           next_try=CASE WHEN verified THEN NULL ELSE deadline END
                           WHERE user_id=?""", event_id, uid)
         else:
+            log.info("Received chat_member for %s; attempting a post-join verification DM", uid)
             self.begin(uid, event_id, uid)
 
     def advance(self, row):
@@ -119,6 +120,7 @@ class Gate:
                 still_timely = row["verified"] or self.now() < row["deadline"]
                 if self.handle_requests and still_timely and self.now() < row["request_date"] + 300:
                     self.api("approveChatJoinRequest", chat_id=self.channel_id, user_id=uid)
+                    log.info("Approved join request for %s", uid)
                 else:
                     log.info("Request for %s awaits admin review", uid)
                 self.after_approval(row)
@@ -131,7 +133,10 @@ class Gate:
         except ApiError as error:
             if error.code in (401, 409):
                 raise
-            log.warning("%s for %s: Telegram %s (%s)", action, uid, error.code, error.description)
+            operation = action
+            if action == "send":
+                operation = "Join-request DM" if row["awaiting_join"] else "Post-join DM"
+            log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
             if action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
             elif action == "approve" and error.code in (400, 403):
@@ -232,11 +237,20 @@ class Gate:
     def handle(self, update):
         if "chat_member" in update:
             self.membership(update["chat_member"], update["update_id"])
-        elif "chat_join_request" in update and self.handle_requests:
+        elif "chat_join_request" in update:
             req = update["chat_join_request"]
-            if (req["chat"]["id"] == self.channel_id and not req["from"]["is_bot"]
-                    and "query_id" not in req):
-                self.begin(req["from"]["id"], update["update_id"], req["user_chat_id"], req["date"])
+            if req["chat"]["id"] != self.channel_id or req["from"]["is_bot"]:
+                return
+            uid = req["from"]["id"]
+            if not self.handle_requests:
+                log.info("Ignored chat_join_request for %s because AUTO_APPROVE_REQUESTS=false", uid)
+                return
+            if "query_id" in req:
+                log.warning("Received join-request query for %s; use an ordinary approval-required invite "
+                            "without assigning this bot as a special join-request processor", uid)
+                return
+            log.info("Received chat_join_request for %s", uid)
+            self.begin(uid, update["update_id"], req["user_chat_id"], req["date"])
         elif "callback_query" in update:
             self.callback(update["callback_query"])
         elif "message" in update:
@@ -295,7 +309,8 @@ def get_channel(api, reference, handle_requests):
         raise SystemExit("Grant Invite Users permission to receive and approve join requests.")
     if api("getWebhookInfo").get("url"):
         raise SystemExit("A webhook is configured. Disconnect the previous webhook before polling.")
-    logging.info("Starting @%s for channel %s (%s)", bot["username"], channel["title"], channel["id"])
+    logging.info("Starting @%s for channel %s (%s), AUTO_APPROVE_REQUESTS=%s",
+                 bot["username"], channel["title"], channel["id"], str(handle_requests).lower())
     return bot["id"], channel["id"]
 
 
@@ -343,7 +358,7 @@ def poll(db, api, gate, offset):
             backoff = 1
         except ApiError as error:
             if error.code == 409:
-                raise SystemExit("Telegram reports a polling conflict. Stop the other bot process or webhook.")
+                raise SystemExit(f"Telegram polling conflict (409): {error.description}") from None
             caught_up = False
             backoff = pause_on_transient(error, backoff)
 
