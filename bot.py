@@ -103,7 +103,10 @@ class Gate:
             self.write("""UPDATE attempts SET awaiting_join=0, event_id=?,
                           action=?, next_try=? WHERE user_id=?""", event_id, action, when, uid)
         else:
-            log.info("Received chat_member for %s; attempting a post-join verification DM", uid)
+            invite = event.get("invite_link", {})
+            log.info("Received chat_member for %s (via_join_request=%s, creates_join_request=%s). "
+                     "Attempting post-join text DM", uid, event.get("via_join_request", "unknown"),
+                     invite.get("creates_join_request", "unknown"))
             self.begin(uid, event_id, uid)
 
     def advance(self, row):
@@ -117,15 +120,17 @@ class Gate:
                     self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
                     log.info("Request for %s awaits admin review", uid)
                     return
-                self.api("sendAnimation", chat_id=row["dm_id"], caption=PROMPT,
-                         reply_markup={"inline_keyboard": [[
-                             {"text": BUTTON, "callback_data": "v:" + row["token"]}
-                         ]]})
+                keyboard = {"inline_keyboard": [[
+                    {"text": BUTTON, "callback_data": "v:" + row["token"]}
+                ]]}
+                message = self.api("sendMessage", chat_id=row["dm_id"], text=PROMPT,
+                                   reply_markup=keyboard)
                 until = self.now() + VERIFY_SECONDS
                 self.write("UPDATE attempts SET deadline=?, action=?, next_try=? WHERE user_id=?",
                            until, "warn_request" if row["awaiting_join"] else "warn",
                            until - WARNING_SECONDS, uid)
-                log.info("Sent verification to user %s", uid)
+                log.info("Sent verification to user %s (text and button)", uid)
+                self.attach_countdown(row["dm_id"], message["message_id"], keyboard)
             elif action in ("warn", "warn_request"):
                 self.warn(row)
             elif action == "approve":
@@ -160,7 +165,7 @@ class Gate:
                 raise
             operation = action
             if action == "send":
-                operation = "Join-request DM" if row["awaiting_join"] else "Post-join DM"
+                operation = "Join-request text DM" if row["awaiting_join"] else "Post-join text DM"
             log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
             if action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
@@ -172,6 +177,19 @@ class Gate:
                 if action == "approve" and not row["verified"]:
                     retry_at = min(retry_at, row["deadline"])
                 self.write("UPDATE attempts SET next_try=? WHERE user_id=?", retry_at, uid)
+
+    def attach_countdown(self, chat_id, message_id, keyboard):
+        # The prompt is already usable and its deadline is saved. A failed edit
+        # must never trigger another DM, reset the timer or mark the user unreachable.
+        try:
+            self.api("editMessageMedia", chat_id=chat_id, message_id=message_id,
+                     media={"type": "animation", "media": "attach://animation", "caption": PROMPT},
+                     reply_markup=keyboard)
+        except ApiError as error:
+            log.warning("Countdown edit failed for %s (Telegram %s, %s). "
+                        "Text verification is active.", chat_id, error.code, error.description)
+        else:
+            log.info("Attached countdown for %s", chat_id)
 
     def after_approval(self, row):
         action = "done" if row["verified"] else "expire"
@@ -324,18 +342,21 @@ class Telegram:
         path = Path(countdown_path) if countdown_path else Path(__file__).with_name("cuenta_atras.mp4")
         try:
             self.countdown = path.read_bytes()
-        except OSError as error:
-            raise SystemExit(f"Cannot read {path}: {error.strerror}. Deploy cuenta_atras.mp4 beside verify_gate.py.") from None
+        except OSError:
+            self.countdown = None
         if not self.countdown:
-            raise SystemExit(f"The countdown animation is empty: {path}")
+            log.warning("Countdown file unavailable at %s. Using text verification.", path)
         self.animation_id = None
 
     def __call__(self, method, **params):
-        if method != "sendAnimation" or "animation" in params:
+        if method != "editMessageMedia" or params["media"]["media"] != "attach://animation":
             return self._request(method, params)
+        if not self.countdown:
+            raise ApiError(0, "cuenta_atras.mp4 unavailable")
         if self.animation_id:
+            media = {**params["media"], "media": self.animation_id}
             try:
-                return self._request(method, {**params, "animation": self.animation_id})
+                return self._request(method, {**params, "media": media})
             except ApiError as error:
                 invalid_id = ("wrong file identifier", "wrong remote file identifier", "invalid file id",
                               "invalid file_id", "file_id_invalid", "file_reference_expired",
