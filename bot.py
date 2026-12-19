@@ -1,4 +1,4 @@
-"""Telegram join-request verification with optional silent monitoring. MONITOR_ONLY=false enables verification."""
+"""Telegram channel verification with a fixed 60-second public join deadline. MONITOR_ONLY=false enables verification."""
 import hashlib
 import http.client
 import json
@@ -22,7 +22,7 @@ REQUEST_PROMPT = ("¿Eres una persona real?\n\n"
                   "Si no confirmas en 60 segundos, rechazaremos tu solicitud.")
 PROMPT = ("¿Eres una persona real o una cuenta falsa?\n\n"
           "Pulsa «Soy humano» para seguir disfrutando del contenido de nuestro canal. "
-          "Si no confirmas en 60 segundos, te expulsaremos automáticamente del canal.")
+          "Si no confirmas en 60 segundos, te bloquearemos permanentemente en el canal.")
 log = logging.getLogger("verify_gate")
 
 
@@ -177,6 +177,7 @@ class Gate:
         self.invite_link = invite_link
         self.now = now
         self.handle_requests = handle_requests
+        self.enforce_from = 0
         with db:
             db.execute("""CREATE TABLE IF NOT EXISTS attempts (
                 user_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL, token TEXT NOT NULL,
@@ -185,6 +186,9 @@ class Gate:
                 action TEXT NOT NULL, next_try REAL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS due ON attempts(next_try)")
+            if not handle_requests:
+                db.execute("""UPDATE attempts SET action='retired', next_try=NULL
+                              WHERE awaiting_join=1 AND next_try IS NOT NULL""")
             if handle_requests:
                 # Disarm pending post-join timers left by earlier deployments.
                 db.execute("""UPDATE attempts SET action='retired', next_try=NULL
@@ -204,15 +208,15 @@ class Gate:
     def schedule(self, uid, action, when):
         self.write("UPDATE attempts SET action=?, next_try=? WHERE user_id=?", action, when, uid)
 
-    def begin(self, uid, event_id, dm_id, request_date=None):
+    def begin(self, uid, event_id, dm_id, request_date=None, *, deadline=None):
         row = self.attempt(uid)
         if row and row["event_id"] == event_id:
             return
         self.write("""INSERT OR REPLACE INTO attempts
-                      (user_id,event_id,token,dm_id,request_date,awaiting_join,action,next_try)
-                      VALUES (?,?,?,?,?,?,'send',?)""",
+                      (user_id,event_id,token,dm_id,request_date,awaiting_join,action,next_try,deadline)
+                      VALUES (?,?,?,?,?,?,'send',?,?)""",
                    uid, event_id, secrets.token_urlsafe(18), dm_id, request_date,
-                   int(request_date is not None), self.now())
+                   int(request_date is not None), self.now(), deadline)
         self.advance(self.attempt(uid))
 
     def membership(self, event, event_id):
@@ -223,7 +227,7 @@ class Gate:
         if not subscriber(new):
             self.remove(uid)
             return
-        if subscriber(old) or staff(old):
+        if subscriber(old) or staff(old) or event["date"] < self.enforce_from:
             return
         row = self.attempt(uid)
         if self.handle_requests:
@@ -239,7 +243,8 @@ class Gate:
             log.info("Received chat_member for %s (via_join_request=%s, creates_join_request=%s). "
                      "Attempting post-join text DM", uid, event.get("via_join_request", "unknown"),
                      invite.get("creates_join_request", "unknown"))
-            self.begin(uid, event_id, uid)
+            # Persist a fixed deadline before making any Telegram requests.
+            self.begin(uid, event_id, uid, deadline=event["date"] + VERIFY_SECONDS)
 
     def advance(self, row):
         """Run one durable job. A temporary API failure reschedules only this user."""
@@ -252,18 +257,27 @@ class Gate:
                     self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
                     log.info("Request for %s awaits admin review", uid)
                     return
+                if not row["awaiting_join"] and row["deadline"] is not None and self.now() >= row["deadline"]:
+                    self.schedule(uid, "expire", self.now())
+                    self.advance(self.attempt(uid))
+                    return
                 keyboard = {"inline_keyboard": [[
                     {"text": BUTTON, "callback_data": "v:" + row["token"]}
                 ]]}
                 prompt = REQUEST_PROMPT if row["awaiting_join"] else PROMPT
+                remaining = VERIFY_SECONDS
+                if row["deadline"] is not None:
+                    remaining = math.ceil(row["deadline"] - self.now())
+                    prompt = prompt.replace("en 60 segundos", f"en los próximos {remaining} segundos")
                 message = self.api("sendMessage", chat_id=row["dm_id"], text=prompt,
                                    reply_markup=keyboard)
-                until = self.now() + VERIFY_SECONDS
+                until = row["deadline"] or self.now() + VERIFY_SECONDS
                 self.write("UPDATE attempts SET deadline=?, action=?, next_try=? WHERE user_id=?",
                            until, "warn_request" if row["awaiting_join"] else "warn",
                            until - WARNING_SECONDS, uid)
                 log.info("Sent verification to user %s (text and button)", uid)
-                self.attach_countdown(row["dm_id"], message["message_id"], keyboard, prompt)
+                if remaining >= VERIFY_SECONDS - 1:
+                    self.attach_countdown(row["dm_id"], message["message_id"], keyboard, prompt)
             elif action in ("warn", "warn_request"):
                 self.warn(row)
             elif action == "approve":
@@ -282,12 +296,12 @@ class Gate:
                     log.info("Declined unverified request for %s", uid)
                 self.remove(uid)
             elif action == "expire":
-                if self.handle_requests:
+                if self.handle_requests or row["verified"]:
                     self.remove(uid)
                     return
                 member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
                 if subscriber(member):
-                    self.api("banChatMember", chat_id=self.channel_id, user_id=uid)
+                    self.api("banChatMember", chat_id=self.channel_id, user_id=uid, until_date=0)
                     log.info("Banned unverified subscriber %s", uid)
                 self.remove(uid)
         except ApiError as error:
@@ -297,7 +311,14 @@ class Gate:
             if action == "send":
                 operation = "Join-request text DM" if row["awaiting_join"] else "Post-join text DM"
             log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
-            if action == "send" and error.code in (400, 403):
+            if action == "send" and row["deadline"] is not None and not row["awaiting_join"]:
+                retry_at = self.now() + max(5, error.retry_after)
+                if error.code in (400, 403) or retry_at >= row["deadline"]:
+                    self.schedule(uid, "expire", row["deadline"])
+                    log.warning("DM unavailable for %s. Pinned verification link active until %s", uid, row["deadline"])
+                else:
+                    self.schedule(uid, "send", retry_at)
+            elif action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
             elif action == "expire_request" and error.code == 400:
                 self.remove(uid)
@@ -435,6 +456,20 @@ class Gate:
             return
         uid = message["from"]["id"]
         row = self.attempt(uid)
+        if (row and not self.handle_requests and not row["awaiting_join"] and not row["verified"]
+                and row["action"] in ("send", "warn", "expire") and row["deadline"] is not None):
+            remaining = math.ceil(row["deadline"] - self.now())
+            if remaining <= 0:
+                self.feedback("sendMessage", chat_id=uid, text="Se ha agotado el plazo de verificación.")
+                return
+            keyboard = {"inline_keyboard": [[{"text": BUTTON, "callback_data": "v:" + row["token"]}]]}
+            self.feedback("sendMessage", chat_id=uid, reply_markup=keyboard,
+                          text=f"Pulsa «Soy humano» para evitar el bloqueo permanente. Tiempo restante: {remaining} s.")
+            if remaining > WARNING_SECONDS:
+                self.schedule(uid, "warn", row["deadline"] - WARNING_SECONDS)
+            else:
+                self.schedule(uid, "expire", row["deadline"])
+            return
         if row and row["action"] == "retired":
             row = None
         if (row and row["action"] == "unreachable" and row["awaiting_join"]
@@ -443,22 +478,7 @@ class Gate:
                        uid, self.now(), uid)
             self.advance(self.attempt(uid))
             return
-        if row and row["action"] == "unreachable" and not row["awaiting_join"] and not self.handle_requests:
-            try:
-                member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
-            except ApiError as error:
-                if error.code not in (400, 403):
-                    raise
-                log.warning("Membership lookup for %s failed: Telegram %s", uid, error.code)
-                self.feedback("sendMessage", chat_id=uid,
-                              text="Pide a un administrador del canal que compruebe tu suscripción.")
-                return
-            if subscriber(member):
-                self.write("UPDATE attempts SET action='send', dm_id=?, next_try=? WHERE user_id=?",
-                           uid, self.now(), uid)
-                self.advance(self.attempt(uid))
-                return
-            self.remove(uid)
+        if row and row["action"] == "unreachable" and not row["awaiting_join"]:
             row = None
         extra = {}
         if row and row["verified"]:
@@ -595,6 +615,8 @@ def get_channel(api, reference, handle_requests, monitor_only=False):
     member = api("getChatMember", chat_id=channel["id"], user_id=bot["id"])
     if member["status"] != "administrator":
         raise SystemExit("Make the bot a channel administrator to receive membership updates.")
+    if channel.get("username") or channel.get("active_usernames"):
+        handle_requests = False
     if not monitor_only and not handle_requests and not member.get("can_restrict_members"):
         raise SystemExit("Add this bot as a channel admin and grant it Ban Users permission.")
     if not monitor_only and handle_requests and not member.get("can_invite_users"):
@@ -604,11 +626,10 @@ def get_channel(api, reference, handle_requests, monitor_only=False):
     mode = "silent monitoring" if monitor_only else "post-join verification"
     if handle_requests:
         mode = "verify before approval"
-        if channel.get("username") or channel.get("active_usernames"):
-            log.warning("Public channel: direct joins can bypass verification. Use a private channel for full coverage.")
+
     logging.info("Starting @%s for channel %s (%s), mode=%s",
                  bot["username"], channel["title"], channel["id"], mode)
-    return bot["id"], channel["id"]
+    return bot["id"], channel["id"], handle_requests
 
 
 def read_checkpoint(db, bot_id, channel_id):
@@ -679,7 +700,7 @@ def main():
     token = os.getenv("BOT_TOKEN", "").strip()
     reference = os.getenv("CHANNEL_ID", "").strip()
     invite = os.getenv("INVITE_LINK", "").strip()
-    approval = os.getenv("AUTO_APPROVE_REQUESTS", "true").strip().lower()
+    approval = os.getenv("AUTO_APPROVE_REQUESTS", "false").strip().lower()
     if approval not in {"true", "false"}:
         raise SystemExit("AUTO_APPROVE_REQUESTS must be true or false.")
     monitoring = os.getenv("MONITOR_ONLY", "false").strip().lower()
@@ -700,17 +721,27 @@ def main():
     backoff = 1
     while True:
         try:
-            bot_id, channel_id = get_channel(api, reference, handle_requests, monitor_only)
+            bot_id, channel_id, handle_requests = get_channel(api, reference, handle_requests, monitor_only)
             break
         except ApiError as error:
             backoff = pause_on_transient(error, backoff)
     db = sqlite3.connect(os.getenv("DB_PATH", "verify_gate.sqlite3"))
     try:
         offset = read_checkpoint(db, bot_id, channel_id)
+        # Ignore first-run backlog. Retain the activation time across restarts.
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS public_enforcement (started INTEGER NOT NULL)")
+            if monitor_only or handle_requests:
+                db.execute("DELETE FROM public_enforcement")
+            else:
+                db.execute("""INSERT INTO public_enforcement SELECT ?
+                              WHERE NOT EXISTS (SELECT 1 FROM public_enforcement)""", (int(time.time()),))
         if monitor_only:
             gate = Monitor(db, api, channel_id)
         else:
             gate = Gate(db, api, channel_id, invite, time.time, handle_requests=handle_requests)
+            if not handle_requests:
+                gate.enforce_from = db.execute("SELECT started FROM public_enforcement").fetchone()[0]
         with ThreadPoolExecutor(max_workers=1) as worker:
             poll(db, api, gate, offset, worker)
     finally:
