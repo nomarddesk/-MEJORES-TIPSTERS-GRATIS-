@@ -1,4 +1,4 @@
-"""Telegram channel verification with a fixed 60-second public join deadline. MONITOR_ONLY=false enables verification."""
+"""Telegram channel verification with a 60-second deadline after successful DM. MONITOR_ONLY=false enables verification."""
 import hashlib
 import http.client
 import json
@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+RETRY_DELAYS = (60, 120, 120)  # Minutes 1, 3 and 5 after the first failure.
 VERIFY_SECONDS = 60
 WARNING_SECONDS = 30
 BUTTON = "✅ Soy humano"
@@ -186,6 +187,9 @@ class Gate:
                 deadline REAL, verified INTEGER NOT NULL DEFAULT 0,
                 action TEXT NOT NULL, next_try REAL
             )""")
+            if "failures" not in {r[1] for r in db.execute("PRAGMA table_info(attempts)")}:
+                db.execute("ALTER TABLE attempts ADD COLUMN failures INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE attempts SET deadline=NULL WHERE action='send' AND awaiting_join=0")
             db.execute("CREATE INDEX IF NOT EXISTS due ON attempts(next_try)")
             if not handle_requests:
                 db.execute("""UPDATE attempts SET action='retired', next_try=NULL
@@ -248,8 +252,7 @@ class Gate:
             log.info("Received chat_member for %s (via_join_request=%s, creates_join_request=%s). "
                      "Attempting post-join text DM", uid, event.get("via_join_request", "unknown"),
                      invite.get("creates_join_request", "unknown"))
-            # Persist a fixed deadline before making any Telegram requests.
-            self.begin(uid, event_id, uid, deadline=event["date"] + VERIFY_SECONDS)
+            self.begin(uid, event_id, uid)
 
     def advance(self, row):
         """Run one durable job. A temporary API failure reschedules only this user."""
@@ -319,14 +322,18 @@ class Gate:
             if action == "send":
                 operation = "Join-request text DM" if row["awaiting_join"] else "Post-join text DM"
             log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
-            if action == "send" and row["deadline"] is not None and not row["awaiting_join"]:
-                retry_at = self.now() + max(5, error.retry_after)
-                if error.code in (400, 403) or retry_at >= row["deadline"]:
-                    self.schedule(uid, "expire", row["deadline"])
-                    log.warning("DM unavailable for %s. Verification via /start remains open until %s",
-                                uid, time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row["deadline"])))
+            if action == "send" and not row["awaiting_join"]:
+                failed = row["failures"]
+                if failed < len(RETRY_DELAYS):
+                    delay = max(RETRY_DELAYS[failed], error.retry_after)
+                    self.write("""UPDATE attempts SET failures=failures+1, next_try=?, deadline=NULL
+                                  WHERE user_id=?""", self.now() + delay, uid)
+                    log.warning("DM retry %s/3 for %s in %s seconds. No ban timer active.",
+                                failed + 1, uid, delay)
                 else:
-                    self.schedule(uid, "send", retry_at)
+                    self.write("""UPDATE attempts SET action='unreachable', next_try=NULL,
+                                  deadline=NULL WHERE user_id=?""", uid)
+                    log.warning("DM unavailable for %s. No ban. Waiting for /start.", uid)
             elif action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
             elif action == "expire_request" and error.code == 400:
@@ -465,6 +472,11 @@ class Gate:
             return
         uid = message["from"]["id"]
         row = self.attempt(uid)
+        if (row and not self.handle_requests and not row["awaiting_join"]
+                and row["action"] in ("send", "unreachable") and row["deadline"] is None):
+            self.schedule(uid, "send", self.now())
+            self.advance(self.attempt(uid))
+            return
         if (row and not self.handle_requests and not row["awaiting_join"] and not row["verified"]
                 and row["action"] in ("send", "warn", "expire") and row["deadline"] is not None):
             remaining = math.ceil(row["deadline"] - self.now())
