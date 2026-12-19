@@ -9,6 +9,7 @@ import re
 import secrets
 import sqlite3
 import time
+import sys
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.error import HTTPError
@@ -225,6 +226,10 @@ class Gate:
         if event["chat"]["id"] != self.channel_id or new["user"]["is_bot"]:
             return
         if not subscriber(new):
+            active = self.attempt(uid)
+            if active and not active["verified"]:
+                log.info("Verification ended for %s on membership update (status=%s, action=%s)",
+                         uid, new.get("status"), active["action"])
             self.remove(uid)
             return
         if subscriber(old) or staff(old) or event["date"] < self.enforce_from:
@@ -303,6 +308,9 @@ class Gate:
                 if subscriber(member):
                     self.api("banChatMember", chat_id=self.channel_id, user_id=uid, until_date=0)
                     log.info("Banned unverified subscriber %s", uid)
+                else:
+                    log.info("Skipped ban for %s at deadline (status=%s, is_member=%s)",
+                             uid, member.get("status"), member.get("is_member"))
                 self.remove(uid)
         except ApiError as error:
             if error.code in (401, 409):
@@ -315,7 +323,8 @@ class Gate:
                 retry_at = self.now() + max(5, error.retry_after)
                 if error.code in (400, 403) or retry_at >= row["deadline"]:
                     self.schedule(uid, "expire", row["deadline"])
-                    log.warning("DM unavailable for %s. Pinned verification link active until %s", uid, row["deadline"])
+                    log.warning("DM unavailable for %s. Verification via /start remains open until %s",
+                                uid, time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(row["deadline"])))
                 else:
                     self.schedule(uid, "send", retry_at)
             elif action == "send" and error.code in (400, 403):
@@ -669,9 +678,13 @@ def poll(db, api, gate, offset, worker):
     batch_size = 20
     backoff = 1
     caught_up = False
+    heartbeat = time.monotonic() + 300
     while True:
         try:
             updates = receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up)
+            if time.monotonic() >= heartbeat:
+                log.info("Telegram polling active")
+                heartbeat = time.monotonic() + 300
             if not updates and offset:
                 # This poll acknowledged the previous batch server-side.
                 with db:
@@ -696,7 +709,7 @@ def poll(db, api, gate, offset, worker):
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     token = os.getenv("BOT_TOKEN", "").strip()
     reference = os.getenv("CHANNEL_ID", "").strip()
     invite = os.getenv("INVITE_LINK", "").strip()
