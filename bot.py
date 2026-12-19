@@ -1,4 +1,5 @@
-"""One-minute Telegram channel verification. Run one instance with persistent SQLite storage."""
+"""Telegram join-request verification with optional silent monitoring. MONITOR_ONLY=false enables verification."""
+import hashlib
 import http.client
 import json
 import logging
@@ -16,6 +17,9 @@ from urllib.request import Request, urlopen
 VERIFY_SECONDS = 60
 WARNING_SECONDS = 30
 BUTTON = "✅ Soy humano"
+REQUEST_PROMPT = ("¿Eres una persona real?\n\n"
+                  "Pulsa «Soy humano» para entrar en el canal. "
+                  "Si no confirmas en 60 segundos, rechazaremos tu solicitud.")
 PROMPT = ("¿Eres una persona real o una cuenta falsa?\n\n"
           "Pulsa «Soy humano» para seguir disfrutando del contenido de nuestro canal. "
           "Si no confirmas en 60 segundos, te expulsaremos automáticamente del canal.")
@@ -39,6 +43,131 @@ def staff(member):
     return member["status"] in ("creator", "administrator")
 
 
+DAY = 86400
+BURST_SIZE = 10
+BURST_SECONDS = 60
+SHORT_STAY = 120
+
+
+class Monitor:
+    """Record membership transitions. Only an administrator who asks gets a reply."""
+
+    def __init__(self, db, api, channel_id, now=time.time):
+        self.db = db
+        self.api = api
+        self.channel_id = channel_id
+        self.now = now
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS activity (
+                event INTEGER PRIMARY KEY, uid INTEGER NOT NULL, ts INTEGER NOT NULL,
+                kind TEXT NOT NULL, source TEXT, burst INTEGER DEFAULT 0,
+                quick_exit INTEGER DEFAULT 0, bot INTEGER NOT NULL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS by_user ON activity(uid,ts)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_source ON activity(source,ts)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_time ON activity(ts)")
+            # Retire old verification timers so a later mode switch cannot revive them.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
+                db.execute("UPDATE attempts SET action='retired', next_try=NULL WHERE next_try IS NOT NULL")
+        self.cleanup_at = 0
+        self.expire()
+
+    def expire(self):
+        if self.now() >= self.cleanup_at:
+            with self.db:
+                self.db.execute("DELETE FROM activity WHERE ts < ?", (self.now() - 2 * DAY,))
+            self.cleanup_at = self.now() + 3600
+
+    def next_due(self):
+        return self.cleanup_at
+
+    def handle(self, update):
+        if "chat_member" in update:
+            event = update["chat_member"]
+            if event["chat"]["id"] == self.channel_id:
+                self.record(update["update_id"], event)
+        elif "message" in update:
+            msg = update["message"]
+            if (msg["chat"]["type"] == "private" and msg.get("text", "").strip() in ("/report", "/informe")
+                    and msg.get("from", {}).get("id") == msg["chat"]["id"]):
+                self.report(msg["chat"]["id"])
+
+    def record(self, event_id, event):
+        old, new = event["old_chat_member"], event["new_chat_member"]
+        user = new["user"]
+        uid, ts = user["id"], event["date"]
+        if staff(old) or staff(new) or subscriber(old) == subscriber(new):
+            return
+        joined = subscriber(new)
+        source = None
+        if joined:
+            url = event.get("invite_link", {}).get("invite_link", "")
+            # Telegram can redact links belonging to other admins. Never merge
+            # those links or users with no invite data into a single campaign.
+            if url and "…" not in url and "..." not in url:
+                source = hashlib.sha256(url.encode()).hexdigest()[:16]
+        with self.db:
+            inserted = self.db.execute("""INSERT OR IGNORE INTO activity(event,uid,ts,kind,source,bot)
+                    VALUES(?,?,?,?,?,?)""", (event_id, uid, ts, "join" if joined else "exit",
+                                             source, int(user["is_bot"])))
+            if not inserted.rowcount or user["is_bot"]:
+                return
+            if joined:
+                self.check_burst(ts, source)
+            elif new["status"] == "left" and event["from"]["id"] == uid:
+                previous = self.db.execute("""SELECT kind,ts FROM activity WHERE uid=? AND event<>?
+                    AND ts<=? ORDER BY ts DESC,event DESC LIMIT 1""", (uid, event_id, ts)).fetchone()
+                if previous and previous[0] == "join" and ts - previous[1] <= SHORT_STAY:
+                    self.db.execute("UPDATE activity SET quick_exit=1 WHERE event=?", (event_id,))
+            counts = self.db.execute("""SELECT SUM(kind='join'), SUM(quick_exit) FROM activity
+                WHERE uid=? AND ts>? AND ts<=?""", (uid, ts - DAY, ts)).fetchone()
+            if (joined and counts[0] == 3) or (not joined and counts[1] == 2):
+                log.info("Review activity for %s: %s joins, %s short stays in 24h", uid, *counts)
+
+    def check_burst(self, ts, source):
+        # Include a channel-wide signal when invite attribution is unavailable.
+        for link in ([None, source] if source else [None]):
+            where = "kind='join' AND bot=0 AND ts>? AND ts<=?"
+            args = [ts - BURST_SECONDS, ts]
+            if link:
+                where += " AND source=?"
+                args.append(link)
+            count = self.db.execute("SELECT COUNT(DISTINCT uid) FROM activity WHERE " + where,
+                                    args).fetchone()[0]
+            if count >= BURST_SIZE:
+                self.db.execute("UPDATE activity SET burst=1 WHERE burst=0 AND " + where, args)
+                if count == BURST_SIZE:
+                    log.info("Join burst: %s distinct accounts in 60s, scope=%s", count, link or "channel")
+
+    def report(self, uid):
+        try:
+            if not staff(self.api("getChatMember", chat_id=self.channel_id, user_id=uid)):
+                return
+            cutoff = self.now() - DAY
+            stats = self.db.execute("""SELECT COUNT(DISTINCT CASE WHEN kind='join' AND bot=0 THEN uid END),
+                COUNT(DISTINCT CASE WHEN kind='join' AND bot=1 THEN uid END),
+                COUNT(DISTINCT CASE WHEN burst=1 THEN uid END), SUM(kind='exit' AND bot=0)
+                FROM activity WHERE ts>?""", (cutoff,)).fetchone()
+            flagged = self.db.execute("""SELECT uid,SUM(kind='join') AS joins,SUM(quick_exit) AS quick
+                FROM activity WHERE ts>? AND bot=0 GROUP BY uid
+                HAVING joins>=3 OR quick>=2 ORDER BY quick DESC, joins DESC, uid""", (cutoff,)).fetchall()
+            lines = ["Actividad observada · últimas 24 h",
+                     f"Cuentas que se unieron: {stats[0]} · Salidas: {stats[3] or 0}",
+                     f"Bots identificados por Telegram: {stats[1]}",
+                     f"Cuentas en ráfagas de 10 o más altas en 60 s: {stats[2]}",
+                     f"Cuentas para revisar: {len(flagged)}",
+                     "Criterio: 3 entradas o 2 salidas voluntarias en 2 minutos o menos tras entrar."]
+            if flagged:
+                lines.append("ID · entradas · salidas rápidas (hasta 30 cuentas)")
+                lines.extend(f"{account} · {joins} · {quick}" for account, joins, quick in flagged[:30])
+            lines.append("Estas señales no demuestran que una cuenta sea falsa.")
+            self.api("sendMessage", chat_id=uid, text="\n".join(lines))
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            log.warning("Admin report unavailable: Telegram %s", error.code)
+
+
 class Gate:
     def __init__(self, db, api, channel_id, invite_link="", now=time.time, *, handle_requests=False):
         self.db = db
@@ -56,6 +185,11 @@ class Gate:
                 action TEXT NOT NULL, next_try REAL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS due ON attempts(next_try)")
+            if handle_requests:
+                # Disarm pending post-join timers left by earlier deployments.
+                db.execute("""UPDATE attempts SET action='retired', next_try=NULL
+                              WHERE action IN ('warn','expire') OR
+                                    (action='send' AND awaiting_join=0)""")
 
     def write(self, sql, *args):
         with self.db:
@@ -92,16 +226,14 @@ class Gate:
         if subscriber(old) or staff(old):
             return
         row = self.attempt(uid)
-        if (row and row["awaiting_join"] and row["deadline"] is not None
-                and event["date"] <= row["request_date"] + 300):
-            # The pre-approval DM already belongs to this admission.
-            action, when = row["action"], row["next_try"]
-            if action == "warn_request":
-                action = "warn"  # An admin admitted them before the reminder.
-            elif action == "approve":
-                action, when = ("done", None) if row["verified"] else ("expire", row["deadline"])
-            self.write("""UPDATE attempts SET awaiting_join=0, event_id=?,
-                          action=?, next_try=? WHERE user_id=?""", event_id, action, when, uid)
+        if self.handle_requests:
+            if row and row["verified"]:
+                self.write("UPDATE attempts SET awaiting_join=0,action='done',next_try=NULL WHERE user_id=?", uid)
+            else:
+                self.remove(uid)
+                log.warning("Direct admission for %s bypassed approval. Check the channel and invite settings. "
+                            "creates_join_request=%s", uid, event.get("invite_link", {}).get("creates_join_request"))
+            return
         else:
             invite = event.get("invite_link", {})
             log.info("Received chat_member for %s (via_join_request=%s, creates_join_request=%s). "
@@ -123,20 +255,20 @@ class Gate:
                 keyboard = {"inline_keyboard": [[
                     {"text": BUTTON, "callback_data": "v:" + row["token"]}
                 ]]}
-                message = self.api("sendMessage", chat_id=row["dm_id"], text=PROMPT,
+                prompt = REQUEST_PROMPT if row["awaiting_join"] else PROMPT
+                message = self.api("sendMessage", chat_id=row["dm_id"], text=prompt,
                                    reply_markup=keyboard)
                 until = self.now() + VERIFY_SECONDS
                 self.write("UPDATE attempts SET deadline=?, action=?, next_try=? WHERE user_id=?",
                            until, "warn_request" if row["awaiting_join"] else "warn",
                            until - WARNING_SECONDS, uid)
                 log.info("Sent verification to user %s (text and button)", uid)
-                self.attach_countdown(row["dm_id"], message["message_id"], keyboard)
+                self.attach_countdown(row["dm_id"], message["message_id"], keyboard, prompt)
             elif action in ("warn", "warn_request"):
                 self.warn(row)
             elif action == "approve":
-                if not row["verified"] and self.now() >= row["deadline"]:
-                    self.schedule(uid, "expire_request", self.now())
-                    self.advance(self.attempt(uid))
+                if not row["verified"]:
+                    self.schedule(uid, "expire_request", row["deadline"])
                     return
                 if self.handle_requests and self.now() < row["request_date"] + 300:
                     self.api("approveChatJoinRequest", chat_id=self.channel_id, user_id=uid)
@@ -144,21 +276,19 @@ class Gate:
                 else:
                     log.info("Request for %s awaits admin review", uid)
                 self.after_approval(row)
-            elif action in ("expire", "expire_request"):
+            elif action == "expire_request":
+                if self.handle_requests and not row["verified"] and self.now() < row["request_date"] + 300:
+                    self.api("declineChatJoinRequest", chat_id=self.channel_id, user_id=uid)
+                    log.info("Declined unverified request for %s", uid)
+                self.remove(uid)
+            elif action == "expire":
+                if self.handle_requests:
+                    self.remove(uid)
+                    return
                 member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
                 if subscriber(member):
                     self.api("banChatMember", chat_id=self.channel_id, user_id=uid)
                     log.info("Banned unverified subscriber %s", uid)
-                elif (action == "expire_request" and member["status"] == "left"
-                      and self.handle_requests and self.now() < row["request_date"] + 300):
-                    # The worker missed the entire warning/admission window.
-                    try:
-                        self.api("declineChatJoinRequest", chat_id=self.channel_id, user_id=uid)
-                    except ApiError as error:
-                        if error.code != 400:
-                            raise
-                        log.info("Telegram could not decline the expired request for %s: %s",
-                                 uid, error.description)
                 self.remove(uid)
         except ApiError as error:
             if error.code in (401, 409):
@@ -169,6 +299,8 @@ class Gate:
             log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
             if action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
+            elif action == "expire_request" and error.code == 400:
+                self.remove(uid)
             elif action == "approve" and error.code in (400, 403):
                 # Another admin may already have processed the request.
                 self.after_approval(row)
@@ -178,12 +310,12 @@ class Gate:
                     retry_at = min(retry_at, row["deadline"])
                 self.write("UPDATE attempts SET next_try=? WHERE user_id=?", retry_at, uid)
 
-    def attach_countdown(self, chat_id, message_id, keyboard):
+    def attach_countdown(self, chat_id, message_id, keyboard, prompt):
         # The prompt is already usable and its deadline is saved. A failed edit
         # must never trigger another DM, reset the timer or mark the user unreachable.
         try:
             self.api("editMessageMedia", chat_id=chat_id, message_id=message_id,
-                     media={"type": "animation", "media": "attach://animation", "caption": PROMPT},
+                     media={"type": "animation", "media": "attach://animation", "caption": prompt},
                      reply_markup=keyboard)
         except ApiError as error:
             log.warning("Countdown edit failed for %s (Telegram %s, %s). "
@@ -206,13 +338,11 @@ class Gate:
             return
         # Persist the next step first. A restart or an ambiguous network error
         # must not cause a second copy of the warning or reset the deadline.
-        self.schedule(uid, "approve" if pending_request else "expire",
-                      self.now() if pending_request else row["deadline"])
+        self.schedule(uid, "expire_request" if pending_request else "expire", row["deadline"])
         interval = f"Quedan {remaining} segundos" if remaining != 1 else "Queda 1 segundo"
         try:
             self.api("sendMessage", chat_id=row["dm_id"],
-                     text=f"⚠️ {interval}. Pulsa «Soy humano» en el mensaje anterior "
-                          "para seguir en el canal.")
+                     text=f"⚠️ {interval}. Pulsa «Soy humano» en el mensaje anterior para verificarte.")
             log.info("Sent verification warning to user %s", uid)
         except ApiError as error:
             if error.code in (401, 409):
@@ -222,8 +352,9 @@ class Gate:
             if error.code == 429 and retry_at < row["deadline"]:
                 self.schedule(uid, row["action"], retry_at)
                 return
-        if pending_request:
-            self.advance(self.attempt(uid))
+
+    def next_due(self):
+        return self.db.execute("SELECT MIN(next_try) FROM attempts").fetchone()[0]
 
     def expire(self):
         # Bound each batch so callbacks continue getting a turn during a large influx.
@@ -247,7 +378,7 @@ class Gate:
         data = query.get("data", "")
         if not data.startswith("v:"):
             return
-        valid = row and data[2:] == row["token"] and row["deadline"] is not None
+        valid = row and row["action"] != "retired" and data[2:] == row["token"] and row["deadline"] is not None
         confirmed = False
         if not valid:
             answer = "Este botón ya no está activo para tu cuenta."
@@ -257,14 +388,14 @@ class Gate:
         elif self.now() >= row["deadline"]:
             answer = "Se ha agotado el plazo de 60 segundos."
         else:
-            approve = row["action"] in ("warn_request", "approve")
+            approve = row["action"] in ("warn_request", "expire_request", "approve")
             self.write("UPDATE attempts SET verified=1, action=?, next_try=? WHERE user_id=?",
                        "approve" if approve else "done", self.now() if approve else None, uid)
             answer = "✅ Tu cuenta está verificada."
             confirmed = True
             log.info("User %s verified", uid)
         self.feedback("answerCallbackQuery", callback_query_id=query["id"], text=answer, show_alert=True)
-        if confirmed and not row["verified"] and row["action"] in ("warn_request", "approve"):
+        if confirmed and not row["verified"] and row["action"] in ("warn_request", "expire_request", "approve"):
             self.advance(self.attempt(uid))
         message = query.get("message")
         if confirmed and message and message["chat"]["id"] == row["dm_id"]:
@@ -275,13 +406,44 @@ class Gate:
                 self.feedback("editMessageText", chat_id=row["dm_id"],
                               message_id=message["message_id"], text="✅ Verificación completada.")
 
+    def test_link(self, uid):
+        try:
+            member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
+            if member["status"] != "creator" and not (staff(member) and member.get("can_invite_users")):
+                return
+            link = self.api("createChatInviteLink", chat_id=self.channel_id, name="Verificación 1 h",
+                            creates_join_request=True, expire_date=int(self.now()) + 3600)
+            if link.get("creates_join_request"):
+                self.feedback("sendMessage", chat_id=uid, text="Enlace de prueba válido durante una hora. "
+                              "Comprueba que aparezca «Solicitar unirme».\n" + link["invite_link"],
+                              link_preview_options={"is_disabled": True})
+            else:
+                self.feedback("sendMessage", chat_id=uid, text="Telegram no activó la aprobación del enlace.")
+        except ApiError as error:
+            if error.code in (401, 409):
+                raise
+            log.warning("Test invite unavailable (Telegram %s)", error.code)
+
     def start(self, message):
         command = message.get("text", "").split(maxsplit=1)
-        if message["chat"]["type"] != "private" or not command or command[0] != "/start":
+        if message["chat"]["type"] != "private" or not command:
+            return
+        if self.handle_requests and command[0] == "/testlink":
+            self.test_link(message["from"]["id"])
+            return
+        if command[0] != "/start":
             return
         uid = message["from"]["id"]
         row = self.attempt(uid)
-        if row and row["action"] == "unreachable" and not row["awaiting_join"]:
+        if row and row["action"] == "retired":
+            row = None
+        if (row and row["action"] == "unreachable" and row["awaiting_join"]
+                and self.handle_requests and self.now() < row["request_date"] + 230):
+            self.write("UPDATE attempts SET action='send', dm_id=?, next_try=? WHERE user_id=?",
+                       uid, self.now(), uid)
+            self.advance(self.attempt(uid))
+            return
+        if row and row["action"] == "unreachable" and not row["awaiting_join"] and not self.handle_requests:
             try:
                 member = self.api("getChatMember", chat_id=self.channel_id, user_id=uid)
             except ApiError as error:
@@ -337,8 +499,10 @@ class Gate:
 
 
 class Telegram:
-    def __init__(self, token, countdown_path=None):
+    def __init__(self, token, countdown_path=None, *, load_countdown=True):
         self.token = token
+        if not load_countdown:
+            return
         path = Path(countdown_path) if countdown_path else Path(__file__).with_name("cuenta_atras.mp4")
         try:
             self.countdown = path.read_bytes()
@@ -423,20 +587,27 @@ def pause_on_transient(error, backoff):
     return min(backoff * 2, 30)
 
 
-def get_channel(api, reference, handle_requests):
+def get_channel(api, reference, handle_requests, monitor_only=False):
     bot = api("getMe")
     channel = api("getChat", chat_id=reference)
     if channel["type"] != "channel":
         raise SystemExit("CHANNEL_ID must identify a Telegram channel.")
     member = api("getChatMember", chat_id=channel["id"], user_id=bot["id"])
-    if member["status"] != "administrator" or not member.get("can_restrict_members"):
+    if member["status"] != "administrator":
+        raise SystemExit("Make the bot a channel administrator to receive membership updates.")
+    if not monitor_only and not handle_requests and not member.get("can_restrict_members"):
         raise SystemExit("Add this bot as a channel admin and grant it Ban Users permission.")
-    if handle_requests and not member.get("can_invite_users"):
+    if not monitor_only and handle_requests and not member.get("can_invite_users"):
         raise SystemExit("Grant Invite Users permission to receive and approve join requests.")
     if api("getWebhookInfo").get("url"):
         raise SystemExit("A webhook is configured. Disconnect the previous webhook before polling.")
-    logging.info("Starting @%s for channel %s (%s), AUTO_APPROVE_REQUESTS=%s",
-                 bot["username"], channel["title"], channel["id"], str(handle_requests).lower())
+    mode = "silent monitoring" if monitor_only else "post-join verification"
+    if handle_requests:
+        mode = "verify before approval"
+        if channel.get("username") or channel.get("active_usernames"):
+            log.warning("Public channel: direct joins can bypass verification. Use a private channel for full coverage.")
+    logging.info("Starting @%s for channel %s (%s), mode=%s",
+                 bot["username"], channel["title"], channel["id"], mode)
     return bot["id"], channel["id"]
 
 
@@ -463,7 +634,7 @@ def receive_updates(worker, api, gate, offset, allowed, batch_size, caught_up):
     future = worker.submit(api, "getUpdates", offset=offset, allowed_updates=allowed,
                            timeout=2, limit=batch_size)
     while caught_up and not future.done():
-        due = gate.db.execute("SELECT MIN(next_try) FROM attempts").fetchone()[0]
+        due = gate.next_due()
         delay = max(0, due - gate.now()) if due is not None else None
         ready, _ = wait([future], timeout=delay)
         if ready:
@@ -508,31 +679,38 @@ def main():
     token = os.getenv("BOT_TOKEN", "").strip()
     reference = os.getenv("CHANNEL_ID", "").strip()
     invite = os.getenv("INVITE_LINK", "").strip()
-    approval = os.getenv("AUTO_APPROVE_REQUESTS", "false").strip().lower()
+    approval = os.getenv("AUTO_APPROVE_REQUESTS", "true").strip().lower()
     if approval not in {"true", "false"}:
         raise SystemExit("AUTO_APPROVE_REQUESTS must be true or false.")
-    handle_requests = approval == "true"
+    monitoring = os.getenv("MONITOR_ONLY", "false").strip().lower()
+    if monitoring not in {"true", "false"}:
+        raise SystemExit("MONITOR_ONLY must be true or false.")
+    monitor_only = monitoring == "true"
+    handle_requests = approval == "true" and not monitor_only
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Set BOT_TOKEN to the token from BotFather.")
     if re.fullmatch(r"-100[0-9]+", reference):
         reference = int(reference)
     elif not re.fullmatch(r"@[A-Za-z0-9_]+", reference):
         raise SystemExit("Set CHANNEL_ID to the channel's numeric -100… ID or public @username.")
-    if invite and not re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[A-Za-z0-9_-]+", invite):
+    if not monitor_only and invite and not re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[A-Za-z0-9_-]+", invite):
         raise SystemExit("INVITE_LINK must be a Telegram channel invite or public channel URL.")
 
-    api = Telegram(token)
+    api = Telegram(token, load_countdown=not monitor_only)
     backoff = 1
     while True:
         try:
-            bot_id, channel_id = get_channel(api, reference, handle_requests)
+            bot_id, channel_id = get_channel(api, reference, handle_requests, monitor_only)
             break
         except ApiError as error:
             backoff = pause_on_transient(error, backoff)
     db = sqlite3.connect(os.getenv("DB_PATH", "verify_gate.sqlite3"))
     try:
         offset = read_checkpoint(db, bot_id, channel_id)
-        gate = Gate(db, api, channel_id, invite, time.time, handle_requests=handle_requests)
+        if monitor_only:
+            gate = Monitor(db, api, channel_id)
+        else:
+            gate = Gate(db, api, channel_id, invite, time.time, handle_requests=handle_requests)
         with ThreadPoolExecutor(max_workers=1) as worker:
             poll(db, api, gate, offset, worker)
     finally:
