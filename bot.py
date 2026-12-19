@@ -323,17 +323,23 @@ class Gate:
                 operation = "Join-request text DM" if row["awaiting_join"] else "Post-join text DM"
             log.warning("%s for %s: Telegram %s (%s)", operation, uid, error.code, error.description)
             if action == "send" and not row["awaiting_join"]:
-                failed = row["failures"]
-                if failed < len(RETRY_DELAYS):
-                    delay = max(RETRY_DELAYS[failed], error.retry_after)
-                    self.write("""UPDATE attempts SET failures=failures+1, next_try=?, deadline=NULL
-                                  WHERE user_id=?""", self.now() + delay, uid)
-                    log.warning("DM retry %s/3 for %s in %s seconds. No ban timer active.",
-                                failed + 1, uid, delay)
-                else:
+                if error.code in (400, 403):
+                    # The user never started the bot. Retrying cannot work.
                     self.write("""UPDATE attempts SET action='unreachable', next_try=NULL,
                                   deadline=NULL WHERE user_id=?""", uid)
                     log.warning("DM unavailable for %s. No ban. Waiting for /start.", uid)
+                else:
+                    failed = row["failures"]
+                    if failed < len(RETRY_DELAYS):
+                        delay = max(RETRY_DELAYS[failed], error.retry_after)
+                        self.write("""UPDATE attempts SET failures=failures+1, next_try=?, deadline=NULL
+                                      WHERE user_id=?""", self.now() + delay, uid)
+                        log.warning("DM retry %s/3 for %s in %s seconds. No ban timer active.",
+                                    failed + 1, uid, delay)
+                    else:
+                        self.write("""UPDATE attempts SET action='unreachable', next_try=NULL,
+                                      deadline=NULL WHERE user_id=?""", uid)
+                        log.warning("DM unavailable for %s. No ban. Waiting for /start.", uid)
             elif action == "send" and error.code in (400, 403):
                 self.write("UPDATE attempts SET action='unreachable', next_try=NULL WHERE user_id=?", uid)
             elif action == "expire_request" and error.code == 400:
