@@ -26,8 +26,15 @@ CHANNEL_LINK = os.getenv("CHANNEL_LINK", "https://t.me/tu_canal")
 DELETE_DELAY = 10          # All normal messages delete after 10 seconds
 IMAGE_INTERVAL = 3         # 3 seconds between past result images
 TYPING_INTERVAL = 2        # 2 seconds between reminder typing messages
-REMINDER_DELAY = 4 * 3600  # 4 hours in seconds
 MAX_REMINDERS = 4          # Total 4 reminders per user
+
+# Reminder delay (seconds). Default = 4 hours. For testing set e.g. 30 or 60 in Railway.
+REMINDER_DELAY = int(os.getenv("REMINDER_DELAY_SECONDS", "14400"))
+
+# How often the reminder worker checks the database.
+# If not set, auto-calculated: 60s in production, much faster when testing.
+_check_env = int(os.getenv("REMINDER_CHECK_SECONDS", "0"))
+REMINDER_CHECK = _check_env if _check_env > 0 else min(60, max(5, REMINDER_DELAY // 4))
 
 # Initialize SQLite Database for tracking reminders
 conn = sqlite3.connect("bot_data.db", check_same_thread=False)
@@ -46,7 +53,7 @@ conn.commit()
 
 
 def register_user_for_reminders(user_id: int):
-    """Starts or resets the 4-hour reminder cycle for a user."""
+    """Starts or resets the reminder cycle for a user."""
     now = time.time()
     next_time = now + REMINDER_DELAY
     cursor.execute(
@@ -88,7 +95,7 @@ async def send_permanent_channel_link(context: ContextTypes.DEFAULT_TYPE, chat_i
     reply_markup = InlineKeyboardMarkup(keyboard)
     await context.bot.send_message(
         chat_id=chat_id,
-        text="👉 **Haz clic en el botón de abajo para unirte a nuestro canal:**",
+        text="👉 Haz clic en el botón de abajo para unirte a nuestro canal:",
         reply_markup=reply_markup,
     )
 
@@ -103,7 +110,7 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id = update.effective_chat.id
         user_id = update.effective_user.id
 
-    # Register user for the 4x 4-hour reminders
+    # Register user for the 4x reminders
     register_user_for_reminders(user_id)
 
     # 1. Initial text message (deletes in 10s)
@@ -129,7 +136,7 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Error sending image {img_path}: {e}")
 
-    # 3. Caption / Content text after the photos (deletes in 10s)
+    # 3. Content text after the photos (deletes in 10s)
     await asyncio.sleep(IMAGE_INTERVAL)
     content_text = (
         "MIRA LA FOTO. A la izquierda, una cuota de 500 de la Champions League de ayer (VERDE). "
@@ -206,9 +213,19 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
     await send_permanent_channel_link(context, chat_id)
 
 
+async def test_reminder_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Instant test of the reminder sequence (does not affect DB counters)."""
+    chat_id = update.effective_chat.id
+    await context.bot.send_message(chat_id=chat_id, text="[PRUEBA] Enviando recordatorio...")
+    await send_reminder(context, chat_id)
+
+
 async def reminder_worker(application: Application):
-    """Background loop checking every minute for due reminders."""
+    """Background loop checking periodically for due reminders."""
     context = application.context
+    logger.info(
+        f"Worker de recordatorios iniciado. Delay={REMINDER_DELAY}s, check cada {REMINDER_CHECK}s"
+    )
     while True:
         now = time.time()
         cursor.execute(
@@ -229,6 +246,7 @@ async def reminder_worker(application: Application):
                         "UPDATE users SET reminders_sent = ?, active = 0 WHERE user_id = ?",
                         (new_count, user_id),
                     )
+                    logger.info(f"Usuario {user_id} alcanzó el máximo de recordatorios.")
                 else:
                     next_time = time.time() + REMINDER_DELAY
                     cursor.execute(
@@ -237,9 +255,9 @@ async def reminder_worker(application: Application):
                     )
                 conn.commit()
             except Exception as e:
-                logger.error(f"Failed sending reminder to {user_id}: {e}")
+                logger.error(f"Fallo enviando recordatorio a {user_id}: {e}")
 
-        await asyncio.sleep(60)
+        await asyncio.sleep(REMINDER_CHECK)
 
 
 async def post_init(application: Application):
@@ -259,6 +277,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", start_flow))
+    app.add_handler(CommandHandler("testreminder", test_reminder_command))
     app.add_handler(CallbackQueryHandler(button_handler))
 
     logger.info("Bot iniciado correctamente...")
