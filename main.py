@@ -23,11 +23,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_LINK = os.getenv("CHANNEL_LINK", "https://t.me/tu_canal")
 
 # Timing constants
-DELETE_DELAY = 5       # All normal messages delete after 5 seconds
-IMAGE_INTERVAL = 3     # 3 seconds between past result images
-TYPING_INTERVAL = 2    # 2 seconds between reminder typing messages
+DELETE_DELAY = 10          # All normal messages delete after 10 seconds
+IMAGE_INTERVAL = 3         # 3 seconds between past result images
+TYPING_INTERVAL = 2        # 2 seconds between reminder typing messages
 REMINDER_DELAY = 4 * 3600  # 4 hours in seconds
-MAX_REMINDERS = 4      # Total 4 reminders per user
+MAX_REMINDERS = 4          # Total 4 reminders per user
 
 # Initialize SQLite Database for tracking reminders
 conn = sqlite3.connect("bot_data.db", check_same_thread=False)
@@ -69,27 +69,27 @@ async def delete_after(message, delay: int = DELETE_DELAY):
     try:
         await message.delete()
     except Exception:
-        pass  # Message already deleted or inaccessible
+        pass
 
 
 async def send_temp_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str, reply_markup=None):
-    """Sends a message and schedules it for deletion after 5 seconds."""
+    """Sends a message and schedules it for deletion after 10 seconds."""
     msg = await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
     asyncio.create_task(delete_after(msg, DELETE_DELAY))
     return msg
 
 
 async def send_permanent_channel_link(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
-    """Sends the channel link with the Start-Over button. This message is NOT deleted."""
+    """Sends the channel join button + Start-Over button. This message is NEVER deleted."""
     keyboard = [
-        [InlineKeyboardButton("🔄 Empezar de nuevo", callback_data="start_over")]
+        [InlineKeyboardButton("📢 Unirse al canal", url=CHANNEL_LINK)],
+        [InlineKeyboardButton("🔄 Empezar de nuevo", callback_data="start_over")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     await context.bot.send_message(
         chat_id=chat_id,
-        text=f"👉 **Únete a nuestro canal aquí:**\n{CHANNEL_LINK}",
+        text="👉 **Haz clic en el botón de abajo para unirte a nuestro canal:**",
         reply_markup=reply_markup,
-        disable_web_page_preview=False,
     )
 
 
@@ -106,14 +106,14 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Register user for the 4x 4-hour reminders
     register_user_for_reminders(user_id)
 
-    # 1. Initial text message
+    # 1. Initial text message (deletes in 10s)
     msg1 = await context.bot.send_message(
         chat_id=chat_id,
         text="¡Estás a un solo clic de empezar a ganar hasta 30.000 € al mes!",
     )
     asyncio.create_task(delete_after(msg1, DELETE_DELAY))
 
-    # 2. 3 past result images with 3 seconds distance
+    # 2. 3 past result images with 3 seconds distance (each deletes in 10s)
     images = ["foto1.jpg", "foto2.jpg", "foto3.jpg"]
     for img_path in images:
         await asyncio.sleep(IMAGE_INTERVAL)
@@ -129,7 +129,7 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Error sending image {img_path}: {e}")
 
-    # 3. Caption / Content text after the photos
+    # 3. Caption / Content text after the photos (deletes in 10s)
     await asyncio.sleep(IMAGE_INTERVAL)
     content_text = (
         "MIRA LA FOTO. A la izquierda, una cuota de 500 de la Champions League de ayer (VERDE). "
@@ -140,6 +140,7 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
     asyncio.create_task(delete_after(msg_content, DELETE_DELAY))
 
     # 4. Community invitation question + 2 buttons
+    # NOTE: This message is NOT auto-deleted; it stays until the user clicks a button.
     await asyncio.sleep(IMAGE_INTERVAL)
     keyboard = [
         [
@@ -148,12 +149,11 @@ async def start_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
-    msg_question = await context.bot.send_message(
+    await context.bot.send_message(
         chat_id=chat_id,
         text="Tenemos hasta 6 juegos en nuestra comunidad gratis semanalmente, ¿quieres ser parte de ello?",
         reply_markup=reply_markup,
     )
-    asyncio.create_task(delete_after(msg_question, DELETE_DELAY))
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -163,18 +163,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     chat_id = query.message.chat_id
 
-    # Delete the clicked question message immediately or let its 5s timer delete it
-    try:
-        await query.message.delete()
-    except Exception:
-        pass
+    # Delete the clicked question message once the user clicks a button
+    if data in ("yes_join", "no_stop"):
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
 
     if data == "yes_join":
-        # Send permanent channel link (not deleted)
+        # Send permanent channel link button message (never deleted)
         await send_permanent_channel_link(context, chat_id)
 
     elif data == "no_stop":
-        # User declined; send a temporary message (will delete in 5s)
+        # Send temporary message (deletes in 10s)
         await send_temp_message(
             context, chat_id, "Entendido. ¡Que tengas un buen día!"
         )
@@ -201,7 +202,7 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         msg = await context.bot.send_message(chat_id=chat_id, text=text)
         asyncio.create_task(delete_after(msg, DELETE_DELAY))
 
-    # Send the permanent link + Start-over button
+    # Send the permanent link button + Start-over button (never deleted)
     await send_permanent_channel_link(context, chat_id)
 
 
@@ -224,13 +225,11 @@ async def reminder_worker(application: Application):
                 await send_reminder(context, user_id)
                 new_count = sent_count + 1
                 if new_count >= MAX_REMINDERS:
-                    # No more reminders
                     cursor.execute(
                         "UPDATE users SET reminders_sent = ?, active = 0 WHERE user_id = ?",
                         (new_count, user_id),
                     )
                 else:
-                    # Schedule next in 4 hours
                     next_time = time.time() + REMINDER_DELAY
                     cursor.execute(
                         "UPDATE users SET reminders_sent = ?, next_reminder_at = ? WHERE user_id = ?",
